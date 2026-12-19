@@ -24,22 +24,28 @@ class _MissingBuiltinAgentError(Exception):
 async def match_route(hass: HomeAssistant, text: str) -> str:
     """Вернуть llm или yandex по методам встроенного агента.
 
+    Назначение: выбрать маршрут последней реплики user на ветке classify.
+    Совпадение не исполняет автоматизацию, сценарий или намерение.
+
+    Параметры:
     hass — Home Assistant. Агент — default_agent менеджера разговора:
     встроенный conversation.home_assistant. Агент выбранного конвейера
-    эти методы не подменяет и не вызывается. text — последняя реплика
-    user без изменений.
+    эти методы не подменяет и не вызывается.
+    text — последняя реплика user без изменений.
 
     Сначала async_recognize_sentence_trigger. Совпадение автоматизации,
     сценария или уже зарегистрированной копии триггера даёт llm, и
-    async_recognize_intent не вызывается. Иначе async_recognize_intent
-    со strict_intents_only. Результат без несопоставленных сущностей
-    даёт llm. Нет результата или есть несопоставленные сущности — yandex.
+    async_recognize_intents не вызывается. Иначе async_recognize_intents
+    со strict_intents_only. Пустой список даёт yandex. У непустого списка
+    решает первый результат: без несопоставленных сущностей — llm,
+    иначе yandex. Остальные элементы списка маршрут не меняют.
 
     Язык входа — hass.config.language. В методы не передаются device_id
-    и satellite_id. Исполнение намерения, автоматизации и сценария
-    не запускается.
+    и satellite_id.
 
-    Нет встроенного агента — _MissingBuiltinAgentError без текста.
+    Результат: строка llm или yandex.
+
+    Ошибки: нет встроенного агента — _MissingBuiltinAgentError без текста.
     Прочее исключение одного из двух методов уходит вызывающему.
     CancelledError, KeyboardInterrupt, SystemExit и GeneratorExit
     этим ответом не становятся.
@@ -58,10 +64,10 @@ async def match_route(hass: HomeAssistant, text: str) -> str:
     )
     if await agent.async_recognize_sentence_trigger(user_input) is not None:
         return ROUTE_LLM
-    result = await agent.async_recognize_intent(
+    results = await agent.async_recognize_intents(
         user_input,
         strict_intents_only=True,
     )
-    if result is not None and not result.unmatched_entities:
+    if results and not results[0].unmatched_entities:
         return ROUTE_LLM
     return ROUTE_YANDEX

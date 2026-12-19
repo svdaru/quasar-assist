@@ -14,7 +14,7 @@ from homeassistant.components.conversation.models import (
     ConversationResult,
 )
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import intent
 from homeassistant.helpers.chat_session import async_get_chat_session
 from homeassistant.setup import async_setup_component
@@ -272,9 +272,14 @@ def patch_session_ids(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
     recorded: list[str | None] = []
     original = async_get_chat_session
 
-    def wrapped(hass: HomeAssistant, conversation_id: str | None = None) -> Any:
+    def wrapped(
+        hass: HomeAssistant,
+        conversation_id: str | None = None,
+        *,
+        context: Context | None = None,
+    ) -> Any:
         recorded.append(conversation_id)
-        return original(hass, conversation_id)
+        return original(hass, conversation_id, context=context)
 
     monkeypatch.setattr(
         "custom_components.quasar_assist.pipeline.async_get_chat_session",

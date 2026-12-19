@@ -122,7 +122,8 @@ async def async_run_pipeline(
     В PipelineInput уходит только текст фразы. Системный текст, история,
     tools, current_time и text.format сюда не копируются. Язык отдельно
     не передаётся, его берёт конвейер. Идентификатор диалога приходит
-    из таймера записи, не из тела запроса. None — конвейер не найден.
+    из таймера записи, не из тела запроса. Сессия чата получает тот же
+    context пользователя, что и запуск. None — конвейер не найден.
     Если запуск завершился исключением, речь пустая, а error_type —
     имя типа. Текст исключения не пишется: в нём может быть реплика.
     Журнал хода запроса ведёт вызывающий, чтобы на запрос была одна
@@ -139,7 +140,7 @@ async def async_run_pipeline(
         events.append(event)
 
     try:
-        with async_get_chat_session(hass, conversation_id) as session:
+        with async_get_chat_session(hass, conversation_id, context=context) as session:
             pipeline_input = PipelineInput(
                 session=session,
                 intent_input=text,

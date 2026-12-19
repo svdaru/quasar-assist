@@ -102,7 +102,7 @@ def _png_size(path: Path) -> tuple[int, int]:
 
 
 def test_manifest_and_hacs() -> None:
-    """Манифест и hacs.json совпадают с контрактом публикации."""
+    """AC-08: манифест, HACS, README и пины требуют Home Assistant 2026.12.0."""
     manifest = json.loads((PACKAGE / "manifest.json").read_text(encoding="utf-8"))
     assert list(manifest) == [
         "domain",
@@ -119,7 +119,7 @@ def test_manifest_and_hacs() -> None:
     ]
     assert manifest["domain"] == "quasar_assist"
     assert manifest["name"] == "Quasar Assist"
-    assert manifest["version"] == "0.4.0"
+    assert manifest["version"] == "0.5.0"
     assert manifest["config_flow"] is True
     assert manifest["dependencies"] == ["assist_pipeline"]
     assert manifest["documentation"] == (
@@ -133,8 +133,28 @@ def test_manifest_and_hacs() -> None:
     assert "quality_scale" not in manifest
     hacs = json.loads((ROOT / "hacs.json").read_text(encoding="utf-8"))
     assert hacs["name"] == "Quasar Assist"
-    major, minor, *_rest = (int(part) for part in hacs["homeassistant"].split("."))
-    assert (major, minor) >= (2026, 3)
+    assert hacs["homeassistant"] == "2026.12.0"
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    russian = (ROOT / "README.ru.md").read_text(encoding="utf-8")
+    assert "2026.12.0" in readme
+    assert "2026.12.0" in russian
+    pins = (ROOT / "requirements_test.txt").read_text(encoding="utf-8")
+    for pin in (
+        "homeassistant==2026.12.0",
+        "home-assistant-intents==2026.12.1",
+        "hassil==3.13.1",
+        "gazetteer-matcher==1.1.0",
+        "mutagen==1.48.1",
+        "ha-ffmpeg==3.2.2",
+        "aiohasupervisor==0.11.0",
+        "ruff==0.17.4",
+        "mypy==2.4.1",
+        "pytest-cov==7.1.0",
+        "pytest-homeassistant-custom-component==0.13.375",
+    ):
+        assert pin in pins
+    assert "pymicro-vad" not in pins
+    assert "pyspeex-noise" not in pins
 
 
 def test_quality_scale_matches_prompt() -> None:
@@ -245,7 +265,7 @@ def test_workflows_and_release_tag() -> None:
         text=True,
     ).stdout.split()
     if tags:
-        assert "0.4.0" in tags or tags == ["0.3.0"]
+        assert "0.5.0" in tags or "0.4.0" in tags
 
 
 def test_production_style_and_no_outbound_model() -> None:
@@ -323,12 +343,20 @@ def test_package_has_no_saved_agent_field() -> None:
     assert "get_agent_manager" in classify
     assert "default_agent" in classify
     assert "async_recognize_sentence_trigger" in classify
-    assert "async_recognize_intent" in classify
+    assert "async_recognize_intents" in classify
     assert "strict_intents_only" in classify
     assert "unmatched_entities" in classify
     assert "async_handle_sentence_triggers" not in classify
     assert "async_handle_intents" not in classify
     assert "hassil" not in classify
+    classify_tree = ast.parse(classify)
+    called = {
+        node.attr for node in ast.walk(classify_tree) if isinstance(node, ast.Attribute)
+    }
+    named = {node.id for node in ast.walk(classify_tree) if isinstance(node, ast.Name)}
+    assert "async_recognize_intents" in called
+    assert "async_recognize_intent" not in called
+    assert "async_recognize_intent" not in named
     tree = ast.parse((PACKAGE / "runtime.py").read_text(encoding="utf-8"))
     runtime_fields = [
         node.target.id

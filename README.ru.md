@@ -12,7 +12,7 @@ English documentation: [README.md](README.md).
 2. Установите **Quasar Assist**.
 3. При первой установке Home Assistant загружает интеграцию с config flow без перезапуска. Обновление уже загруженной интеграции требует перезапуск, который предлагает магазин.
 
-Нужен Home Assistant 2026.3 или новее. С этой версии Home Assistant отдаёт локальный значок из `custom_components/quasar_assist/brand/`.
+Нужен Home Assistant 2026.12.0 или новее. С этой версии Home Assistant отдаёт локальный значок из `custom_components/quasar_assist/brand/`.
 
 ## Долгоживущий токен доступа
 

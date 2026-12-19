@@ -12,7 +12,7 @@ Install Quasar Assist from the Home Assistant Marketplace.
 2. Install **Quasar Assist**.
 3. Home Assistant loads a config-flow integration on first install without a restart. An update of an already loaded integration needs the restart that the Marketplace offers.
 
-Home Assistant 2026.3 or newer is required. From that version Home Assistant serves the local icon in `custom_components/quasar_assist/brand/`.
+Home Assistant 2026.12.0 or newer is required. From that version Home Assistant serves the local icon in `custom_components/quasar_assist/brand/`.
 
 ## Long-lived access token
 

@@ -8,13 +8,15 @@ from typing import Any
 import pytest
 from aiohttp.client_exceptions import ServerDisconnectedError
 from hassil.intents import Intent, IntentData
-from hassil.models import UnmatchedTextEntity
+from hassil.models import UnmatchedEntity, UnmatchedTextEntity
 from hassil.recognize import RecognizeResult
 from homeassistant.components.assist_pipeline.pipeline import async_get_pipeline
-from homeassistant.components.automation import DATA_COMPONENT, AutomationEntity
+from homeassistant.components.automation import AutomationEntity
+from homeassistant.components.automation.const import DATA_COMPONENT
 from homeassistant.components.conversation.agent_manager import get_agent_manager
 from homeassistant.components.conversation.const import HOME_ASSISTANT_AGENT
 from homeassistant.components.conversation.default_agent import DefaultAgent
+from homeassistant.components.conversation.gazetteer import GazetteerFallback
 from homeassistant.components.conversation.models import ConversationInput
 from homeassistant.components.conversation.trigger import async_attach_trigger
 from homeassistant.components.homeassistant.exposed_entities import (
@@ -209,6 +211,28 @@ def forbid_execution(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(AutomationEntity, "async_trigger", _forbidden)
 
 
+def forbid_gazetteer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Вызов gazetteer на ветке classify — ошибка теста."""
+
+    async def _forbidden(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("gazetteer")
+
+    monkeypatch.setattr(DefaultAgent, "_async_gazetteer_fallback", _forbidden)
+    monkeypatch.setattr(GazetteerFallback, "async_interpret", _forbidden)
+
+
+def intent_result(*, unmatched: bool) -> RecognizeResult:
+    """Результат распознавания: с несопоставленными сущностями или без них."""
+    unmatched_entities: dict[str, UnmatchedEntity] = (
+        {"name": UnmatchedTextEntity("name", "спальня")} if unmatched else {}
+    )
+    return RecognizeResult(
+        intent=Intent("HassTurnOn"),
+        intent_data=IntentData([]),
+        unmatched_entities=unmatched_entities,
+    )
+
+
 def watch_route(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Запомнить вызов маршрута и вернуть llm, если его всё же вызвали."""
     seen: list[str] = []
@@ -283,7 +307,7 @@ async def test_automation_trigger_is_llm(
     hass_client: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AC-01: триггер автоматизации даёт llm, действие и конвейер молчат."""
+    """AC-01: триггер раньше списка намерений, действие и конвейер молчат."""
     pipeline_id, _engine = await async_create_pipeline(hass, "Спальня")
     capture = PipelineCapture()
     patch_execute(monkeypatch, capture)
@@ -323,14 +347,14 @@ async def test_automation_trigger_is_llm(
         assert user_input.satellite_id is None
         return await original_trigger(self, user_input)
 
-    async def _intent(
+    async def _intents(
         self: DefaultAgent,
         user_input: ConversationInput,
         strict_intents_only: bool = False,
     ) -> Any:
         del self, user_input, strict_intents_only
-        seen.append("intent")
-        raise AssertionError("async_recognize_intent")
+        seen.append("intents")
+        raise AssertionError("async_recognize_intents")
 
     monkeypatch.setattr(
         "custom_components.quasar_assist.http.refresh_pipeline", _refresh
@@ -345,8 +369,9 @@ async def test_automation_trigger_is_llm(
         _register,
     )
     monkeypatch.setattr(DefaultAgent, "async_recognize_sentence_trigger", _trigger)
-    monkeypatch.setattr(DefaultAgent, "async_recognize_intent", _intent)
+    monkeypatch.setattr(DefaultAgent, "async_recognize_intents", _intents)
     forbid_execution(monkeypatch)
+    forbid_gazetteer(monkeypatch)
     fired = listen(hass)
     client = await hass_client()
     response = await client.post(
@@ -438,6 +463,7 @@ async def test_strict_intent_is_llm(
     pipeline_id, _engine = await async_create_pipeline(hass, "Спальня")
     forbid_pipeline(monkeypatch)
     forbid_execution(monkeypatch)
+    forbid_gazetteer(monkeypatch)
     entry = await async_add_entry(hass, pipeline_id)
     await async_builtin_agent(hass)
     put_light(hass, "light.kitchen", "kitchen", exposed=True)
@@ -464,6 +490,7 @@ async def test_unexposed_name_is_yandex(
     pipeline_id, _engine = await async_create_pipeline(hass, "Спальня")
     forbid_pipeline(monkeypatch)
     forbid_execution(monkeypatch)
+    forbid_gazetteer(monkeypatch)
     entry = await async_add_entry(hass, pipeline_id)
     moment = dt_util.utcnow()
     entry.runtime_data.conversation_id = "live-dialogue"
@@ -485,54 +512,132 @@ async def test_unexposed_name_is_yandex(
     assert entry.runtime_data.last_success == moment
 
 
-async def test_unmatched_entities_are_yandex(
+async def test_first_intent_without_unmatched_is_llm(
     hass: HomeAssistant,
     hass_client: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Поле unmatched_entities: пустое даёт llm, непустое — yandex."""
+    """AC-02: первый результат без несопоставленных сущностей даёт llm."""
     pipeline_id, _engine = await async_create_pipeline(hass, "Спальня")
     forbid_pipeline(monkeypatch)
     forbid_execution(monkeypatch)
+    forbid_gazetteer(monkeypatch)
     entry = await async_add_entry(hass, pipeline_id)
+    moment = dt_util.utcnow()
+    entry.runtime_data.conversation_id = "live-dialogue"
+    entry.runtime_data.last_success = moment
     await async_builtin_agent(hass)
-    unmatched = RecognizeResult(
-        intent=Intent("HassTurnOn"),
-        intent_data=IntentData([]),
-        unmatched_entities={"name": UnmatchedTextEntity("name", "спальня")},
-    )
-    matched = RecognizeResult(
-        intent=Intent("HassTurnOn"),
-        intent_data=IntentData([]),
-    )
-    assert not matched.unmatched_entities
-    queued = [unmatched, matched]
-    flags: list[bool] = []
+    phrase = "turn on kitchen"
+    calls: list[tuple[str, str, bool, dict[str, Any]]] = []
 
-    async def _intent(
+    async def _intents(
         self: DefaultAgent,
         user_input: ConversationInput,
         strict_intents_only: bool = False,
-    ) -> RecognizeResult:
+        **kwargs: Any,
+    ) -> list[RecognizeResult]:
         del self
+        calls.append(
+            (user_input.text, user_input.language, strict_intents_only, kwargs)
+        )
         assert user_input.device_id is None
         assert user_input.satellite_id is None
-        flags.append(strict_intents_only)
-        return queued.pop(0)
+        return [intent_result(unmatched=False), intent_result(unmatched=True)]
 
-    monkeypatch.setattr(DefaultAgent, "async_recognize_intent", _intent)
+    monkeypatch.setattr(DefaultAgent, "async_recognize_intents", _intents)
     client = await hass_client()
-    hidden = await client.post(
+    response = await client.post(
+        RESPONSES_URL,
+        json=classify_body(entry.entry_id, phrase, history=False),
+    )
+    assert await read_route(response) == "llm"
+    assert len(calls) == 1
+    text, language, strict, kwargs = calls[0]
+    assert text == phrase
+    assert language == hass.config.language
+    assert strict is True
+    assert "device_id" not in kwargs
+    assert "satellite_id" not in kwargs
+    assert entry.runtime_data.conversation_id == "live-dialogue"
+    assert entry.runtime_data.last_success == moment
+
+
+async def test_empty_intent_list_is_yandex(
+    hass: HomeAssistant,
+    hass_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-03: пустой список намерений даёт yandex, диалог не меняется."""
+    pipeline_id, _engine = await async_create_pipeline(hass, "Спальня")
+    forbid_pipeline(monkeypatch)
+    forbid_execution(monkeypatch)
+    forbid_gazetteer(monkeypatch)
+    entry = await async_add_entry(hass, pipeline_id)
+    moment = dt_util.utcnow()
+    entry.runtime_data.conversation_id = "live-dialogue"
+    entry.runtime_data.last_success = moment
+    await async_builtin_agent(hass)
+    calls: list[str] = []
+
+    async def _intents(
+        self: DefaultAgent,
+        user_input: ConversationInput,
+        strict_intents_only: bool = False,
+    ) -> list[RecognizeResult]:
+        del self, user_input
+        calls.append("intents")
+        assert strict_intents_only is True
+        return []
+
+    monkeypatch.setattr(DefaultAgent, "async_recognize_intents", _intents)
+    client = await hass_client()
+    response = await client.post(
+        RESPONSES_URL,
+        json=classify_body(entry.entry_id, "фразу никто не знает", history=False),
+    )
+    assert await read_route(response) == "yandex"
+    assert calls == ["intents"]
+    assert entry.runtime_data.conversation_id == "live-dialogue"
+    assert entry.runtime_data.last_success == moment
+
+
+async def test_first_intent_with_unmatched_is_yandex(
+    hass: HomeAssistant,
+    hass_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-04: несопоставленные сущности первого результата дают yandex."""
+    pipeline_id, _engine = await async_create_pipeline(hass, "Спальня")
+    forbid_pipeline(monkeypatch)
+    forbid_execution(monkeypatch)
+    forbid_gazetteer(monkeypatch)
+    entry = await async_add_entry(hass, pipeline_id)
+    moment = dt_util.utcnow()
+    entry.runtime_data.conversation_id = "live-dialogue"
+    entry.runtime_data.last_success = moment
+    await async_builtin_agent(hass)
+    calls: list[str] = []
+
+    async def _intents(
+        self: DefaultAgent,
+        user_input: ConversationInput,
+        strict_intents_only: bool = False,
+    ) -> list[RecognizeResult]:
+        del self, user_input
+        calls.append("intents")
+        assert strict_intents_only is True
+        return [intent_result(unmatched=True), intent_result(unmatched=False)]
+
+    monkeypatch.setattr(DefaultAgent, "async_recognize_intents", _intents)
+    client = await hass_client()
+    response = await client.post(
         RESPONSES_URL,
         json=classify_body(entry.entry_id, "turn on спальня", history=False),
     )
-    clean = await client.post(
-        RESPONSES_URL,
-        json=classify_body(entry.entry_id, "turn on kitchen", history=False),
-    )
-    assert await read_route(hidden) == "yandex"
-    assert await read_route(clean) == "llm"
-    assert flags == [True, True]
+    assert await read_route(response) == "yandex"
+    assert calls == ["intents"]
+    assert entry.runtime_data.conversation_id == "live-dialogue"
+    assert entry.runtime_data.last_success == moment
 
 
 async def test_no_trigger_and_no_intent_is_yandex(
@@ -586,13 +691,18 @@ async def test_without_classify_runs_pipeline(
     hass_client: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AC-07: без ветки фраза идёт в конвейер, наш маршрут не вызывается."""
+    """AC-07 и AC-N15: без ветки фраза идёт в конвейер, список намерений молчит."""
     pipeline_id, engine = await async_create_pipeline(hass, "Спальня")
     engine.speech = "Включила свет"
     capture = PipelineCapture()
     patch_execute(monkeypatch, capture)
     entry = await async_add_entry(hass, pipeline_id)
     seen = watch_route(monkeypatch)
+
+    async def _intents_forbidden(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("async_recognize_intents")
+
+    monkeypatch.setattr(DefaultAgent, "async_recognize_intents", _intents_forbidden)
     client = await hass_client()
     body = classify_body(
         entry.entry_id,
@@ -696,27 +806,27 @@ async def test_home_assistant_language(
         is not None
     )
     assert (
-        await agent.async_recognize_intent(
+        await agent.async_recognize_intents(
             spoken(intent_phrase, "en"), strict_intents_only=True
         )
-        is None
+        == []
     )
     assert (
-        await agent.async_recognize_intent(
+        await agent.async_recognize_intents(
             spoken(intent_phrase, "ru"), strict_intents_only=True
         )
-        is None
+        == []
     )
-    german = await agent.async_recognize_intent(
+    german = await agent.async_recognize_intents(
         spoken(intent_phrase, "de"), strict_intents_only=True
     )
-    assert german is not None
-    assert not german.unmatched_entities
+    assert german
+    assert not german[0].unmatched_entities
     assert stored.conversation_language == "en"
     assert hass.config.language == "de"
     calls: list[tuple[str, dict[str, Any], ConversationInput]] = []
     original_trigger = DefaultAgent.async_recognize_sentence_trigger
-    original_intent = DefaultAgent.async_recognize_intent
+    original_intents = DefaultAgent.async_recognize_intents
 
     async def _trigger(
         self: DefaultAgent, user_input: ConversationInput, **kwargs: Any
@@ -724,7 +834,7 @@ async def test_home_assistant_language(
         calls.append(("trigger", kwargs, user_input))
         return await original_trigger(self, user_input, **kwargs)
 
-    async def _intent(
+    async def _intents(
         self: DefaultAgent,
         user_input: ConversationInput,
         strict_intents_only: bool = False,
@@ -732,12 +842,12 @@ async def test_home_assistant_language(
     ) -> Any:
         calls.append(
             (
-                "intent",
+                "intents",
                 {"strict_intents_only": strict_intents_only, **kwargs},
                 user_input,
             )
         )
-        return await original_intent(
+        return await original_intents(
             self,
             user_input,
             strict_intents_only=strict_intents_only,
@@ -745,7 +855,7 @@ async def test_home_assistant_language(
         )
 
     monkeypatch.setattr(DefaultAgent, "async_recognize_sentence_trigger", _trigger)
-    monkeypatch.setattr(DefaultAgent, "async_recognize_intent", _intent)
+    monkeypatch.setattr(DefaultAgent, "async_recognize_intents", _intents)
     client = await hass_client()
     trigger_body = classify_body(
         entry.entry_id,
@@ -764,7 +874,7 @@ async def test_home_assistant_language(
     intended = await client.post(RESPONSES_URL, json=intent_body)
     assert await read_route(triggered) == "llm"
     assert await read_route(intended) == "llm"
-    assert [item[0] for item in calls] == ["trigger", "trigger", "intent"]
+    assert [item[0] for item in calls] == ["trigger", "trigger", "intents"]
     for _kind, kwargs, user_input in calls:
         assert "device_id" not in kwargs
         assert "satellite_id" not in kwargs
@@ -1003,7 +1113,7 @@ async def test_pipeline_agent_is_not_called(
         raise AssertionError("агент конвейера")
 
     engine.async_recognize_sentence_trigger = _refuse  # type: ignore[attr-defined]
-    engine.async_recognize_intent = _refuse  # type: ignore[attr-defined]
+    engine.async_recognize_intents = _refuse  # type: ignore[attr-defined]
     await async_setup_automations(hass, [automation_item("Лампа", "включи лампу")])
     client = await hass_client()
     response = await client.post(
@@ -1265,7 +1375,7 @@ async def test_missing_builtin_agent_is_empty_500(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """AC-N05: нет встроенного агента — пустой 500, методы не вызываются."""
+    """AC-N05 и AC-N14: нет встроенного агента — пустой 500, методы не вызываются."""
     pipeline_id, _engine = await async_create_pipeline(hass, "Спальня")
     forbid_pipeline(monkeypatch)
     entry = await async_add_entry(hass, pipeline_id)
@@ -1278,7 +1388,7 @@ async def test_missing_builtin_agent_is_empty_500(
         calls.append("method")
 
     monkeypatch.setattr(DefaultAgent, "async_recognize_sentence_trigger", _called)
-    monkeypatch.setattr(DefaultAgent, "async_recognize_intent", _called)
+    monkeypatch.setattr(DefaultAgent, "async_recognize_intents", _called)
     # Конвейер уже поднял разговор. Убираем указатель встроенного агента.
     manager = get_agent_manager(hass)
     assert manager.default_agent is not None
@@ -1325,19 +1435,19 @@ async def test_method_exceptions_are_empty_500(
         del self, user_input
         raise RuntimeError("секрет-триггера")
 
-    async def _intent_count(
+    async def _intents_count(
         self: DefaultAgent,
         user_input: ConversationInput,
         strict_intents_only: bool = False,
     ) -> Any:
         del self, user_input, strict_intents_only
-        intent_calls.append("intent")
-        return None
+        intent_calls.append("intents")
+        return []
 
     monkeypatch.setattr(
         DefaultAgent, "async_recognize_sentence_trigger", _trigger_failed
     )
-    monkeypatch.setattr(DefaultAgent, "async_recognize_intent", _intent_count)
+    monkeypatch.setattr(DefaultAgent, "async_recognize_intents", _intents_count)
     caplog.clear()
     triggered = await client.post(
         RESPONSES_URL,
@@ -1356,7 +1466,7 @@ async def test_method_exceptions_are_empty_500(
         del self, user_input
         return None
 
-    async def _intent_failed(
+    async def _intents_failed(
         self: DefaultAgent,
         user_input: ConversationInput,
         strict_intents_only: bool = False,
@@ -1365,7 +1475,7 @@ async def test_method_exceptions_are_empty_500(
         raise RuntimeError("секрет-намерения")
 
     monkeypatch.setattr(DefaultAgent, "async_recognize_sentence_trigger", _trigger_miss)
-    monkeypatch.setattr(DefaultAgent, "async_recognize_intent", _intent_failed)
+    monkeypatch.setattr(DefaultAgent, "async_recognize_intents", _intents_failed)
     caplog.clear()
     intended = await client.post(
         RESPONSES_URL,
@@ -1387,10 +1497,10 @@ async def test_method_exceptions_are_empty_500(
         ("async_recognize_sentence_trigger", KeyboardInterrupt),
         ("async_recognize_sentence_trigger", SystemExit),
         ("async_recognize_sentence_trigger", GeneratorExit),
-        ("async_recognize_intent", asyncio.CancelledError),
-        ("async_recognize_intent", KeyboardInterrupt),
-        ("async_recognize_intent", SystemExit),
-        ("async_recognize_intent", GeneratorExit),
+        ("async_recognize_intents", asyncio.CancelledError),
+        ("async_recognize_intents", KeyboardInterrupt),
+        ("async_recognize_intents", SystemExit),
+        ("async_recognize_intents", GeneratorExit),
     ],
 )
 async def test_route_reraises_passthrough(
@@ -1420,7 +1530,7 @@ async def test_route_reraises_passthrough(
 
 @pytest.mark.parametrize(
     "method_name",
-    ["async_recognize_sentence_trigger", "async_recognize_intent"],
+    ["async_recognize_sentence_trigger", "async_recognize_intents"],
 )
 async def test_client_cancellation_is_not_empty_500(
     hass: HomeAssistant,
@@ -1477,18 +1587,32 @@ async def test_token_is_not_stored_on_classify(
     hass_read_only_access_token: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SEC-AC-01b: токен ветки не попадает в запись, настройки и runtime_data."""
-    del monkeypatch
+    """SEC-AC-02: токен ветки не попадает в запись, настройки и runtime_data."""
     pipeline_id, _engine = await async_create_pipeline(hass, "Спальня")
     entry = await async_add_entry(hass, pipeline_id)
-    await async_setup_automations(hass, [automation_item("Лампа", "включи лампу")])
+    await async_builtin_agent(hass)
     client = await hass_client(hass_read_only_access_token)
-    phrase = "включи лампу"
+    phrase = "фразу никто не знает"
+    calls: list[str] = []
+    original_intents = DefaultAgent.async_recognize_intents
+
+    async def _intents(
+        self: DefaultAgent,
+        user_input: ConversationInput,
+        strict_intents_only: bool = False,
+    ) -> Any:
+        calls.append("intents")
+        return await original_intents(
+            self, user_input, strict_intents_only=strict_intents_only
+        )
+
+    monkeypatch.setattr(DefaultAgent, "async_recognize_intents", _intents)
     response = await client.post(
         RESPONSES_URL,
         json=classify_body(entry.entry_id, phrase, history=False),
     )
-    assert await read_route(response) == "llm"
+    assert await read_route(response) == "yandex"
+    assert calls == ["intents"]
     stored = json.dumps(
         {
             "data": dict(entry.data),
@@ -1515,14 +1639,30 @@ async def test_classify_does_not_read_body_dialogue_or_pipeline(
     hass_client: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SEC-AC-03: на ветке не читаются диалог и конвейер из тела."""
+    """SEC-AC-04: список намерений без конвейера, тела диалога и gazetteer."""
     pipeline_id, _engine = await async_create_pipeline(hass, "Спальня")
     forbid_pipeline(monkeypatch)
+    forbid_execution(monkeypatch)
+    forbid_gazetteer(monkeypatch)
     entry = await async_add_entry(hass, pipeline_id)
     moment = dt_util.utcnow()
     entry.runtime_data.conversation_id = "live-dialogue"
     entry.runtime_data.last_success = moment
-    await async_setup_automations(hass, [automation_item("Лампа", "включи лампу")])
+    await async_builtin_agent(hass)
+    calls: list[str] = []
+    original_intents = DefaultAgent.async_recognize_intents
+
+    async def _intents(
+        self: DefaultAgent,
+        user_input: ConversationInput,
+        strict_intents_only: bool = False,
+    ) -> Any:
+        calls.append("intents")
+        return await original_intents(
+            self, user_input, strict_intents_only=strict_intents_only
+        )
+
+    monkeypatch.setattr(DefaultAgent, "async_recognize_intents", _intents)
 
     async def _guarded(request: Any) -> object:
         loaded = await async_load_json_body(request)
@@ -1536,11 +1676,80 @@ async def test_classify_does_not_read_body_dialogue_or_pipeline(
     client = await hass_client()
     response = await client.post(
         RESPONSES_URL,
-        json=classify_body(entry.entry_id, "включи лампу", history=False),
+        json=classify_body(entry.entry_id, "фразу никто не знает", history=False),
     )
-    assert await read_route(response) == "llm"
+    assert await read_route(response) == "yandex"
+    assert calls == ["intents"]
     assert entry.runtime_data.conversation_id == "live-dialogue"
     assert entry.runtime_data.last_success == moment
+
+
+async def test_classify_skips_gazetteer_when_trigger_misses(
+    hass: HomeAssistant,
+    hass_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-N11: триггер не совпал, gazetteer не вызывается."""
+    pipeline_id, _engine = await async_create_pipeline(hass, "Спальня")
+    forbid_pipeline(monkeypatch)
+    forbid_execution(monkeypatch)
+    forbid_gazetteer(monkeypatch)
+    entry = await async_add_entry(hass, pipeline_id)
+    await async_builtin_agent(hass)
+    client = await hass_client()
+    response = await client.post(
+        RESPONSES_URL,
+        json=classify_body(entry.entry_id, "фразу никто не знает", history=False),
+    )
+    assert await read_route(response) == "yandex"
+
+
+async def test_classify_does_not_handle_triggers_or_intents(
+    hass: HomeAssistant,
+    hass_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-N12: classify не вызывает исполнение триггеров и намерений."""
+    pipeline_id, _engine = await async_create_pipeline(hass, "Спальня")
+    forbid_pipeline(monkeypatch)
+    forbid_execution(monkeypatch)
+    forbid_gazetteer(monkeypatch)
+    entry = await async_add_entry(hass, pipeline_id)
+    await async_setup_automations(hass, [automation_item("Лампа", "включи лампу")])
+    put_light(hass, "light.kitchen", "kitchen", exposed=True)
+    client = await hass_client()
+    phrases = ("включи лампу", "turn on kitchen", "фразу никто не знает")
+    for phrase in phrases:
+        response = await client.post(
+            RESPONSES_URL,
+            json=classify_body(entry.entry_id, phrase, history=False),
+        )
+        assert await read_route(response) in {"llm", "yandex"}
+
+
+async def test_successful_classify_route_is_llm_or_yandex(
+    hass: HomeAssistant,
+    hass_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-N13: успешный classify возвращает только llm или yandex."""
+    pipeline_id, _engine = await async_create_pipeline(hass, "Спальня")
+    forbid_pipeline(monkeypatch)
+    forbid_execution(monkeypatch)
+    entry = await async_add_entry(hass, pipeline_id)
+    await async_setup_automations(hass, [automation_item("Лампа", "включи лампу")])
+    put_light(hass, "light.kitchen", "kitchen", exposed=True)
+    client = await hass_client()
+    phrases = ("включи лампу", "turn on kitchen", "фразу никто не знает")
+    routes: list[str] = []
+    for phrase in phrases:
+        response = await client.post(
+            RESPONSES_URL,
+            json=classify_body(entry.entry_id, phrase, history=False),
+        )
+        routes.append(await read_route(response))
+    assert routes == ["llm", "llm", "yandex"]
+    assert set(routes) <= {"llm", "yandex"}
 
 
 async def test_models_do_not_classify_or_log_phrase(
